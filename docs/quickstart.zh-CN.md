@@ -25,6 +25,8 @@ CPU 模式只检查版本和矩阵计算；TPU 模式还会跑一个小 Pallas k
 
 以上安装用于原生 JAX 路径。tpu-inference 适配层依赖固定版本与源码，不能直接在引擎环境执行这组升级命令。接入引擎时推荐同进程执行、通过 ICI 同步权重；双进程和主机中转仅保留为开发对照。该接入仍属于实验配置，具体区别与适用范围见[整体设计](design-overview.zh-CN.md)。
 
+公开入口默认采用两芯片训练、两芯片推理，不包含测速使用的四芯片实验适配层以及后续采样优化。环境差异见[整体设计 §6.5](design-overview.zh-CN.md#65-当前限制)，采样优化实验见[tpu-inference 性能分析](tpu-inference-performance.zh-CN.md)。
+
 **模型准备：** 下载 `google/gemma-4-E2B-it` 到本地目录（需包含配置、tokenizer、safetensors 权重）。下文统一用 `/path/to/e2b-snapshot` 指代，运行前替换成实际路径。
 
 **数据：** SFT 短测试自带内置问答，不需要额外数据。GRPO 用 GSM8K，首次运行会自动下载；如果已有缓存，可设 `HF_HUB_OFFLINE=1` 和 `HF_DATASETS_OFFLINE=1` 离线运行。

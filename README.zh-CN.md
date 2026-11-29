@@ -23,7 +23,7 @@
 | 保存与恢复 | 分块写出设备数组，保存参数、优化器状态及续训所需的随机配置和数据位置；按目标分片加载，提供连续训练与新进程续训的比较脚本 |
 | 完整实验 | GSM8K 上 200 步的标准 GRPO 实验：训练前检查数据，连续训练，中途换新进程续训，再独立加载训练结果评估；自动比较续训结果、汇总评估曲线和耗时，可记录到 W&B |
 | 数据、评估与诊断 | GSM8K、MATH 数据处理与奖励计算，独立评估和训练期间评估；记录训练指标、概率差异、编译与内存信息，可选接入 W&B |
-| Pallas LM-head/logprob | 四芯片 TPU v4、BF16 的可选训练后端；保留原生前向和 hidden 梯度，用 Pallas 计算部分权重梯度，目前仍为实验选项|
+| Pallas LM-head/logprob | 四芯片 TPU v4、BF16 的可选训练后端；保留原生前向和 hidden 梯度，用 Pallas 计算部分权重梯度，目前仍为实验选项 |
 | 单 chip Pallas attention | 针对 TPU v4 的 Splash 前向、反向、双 TensorCore 分工与存储优化；目前是独立实验实现 |
 
 各部分的实现细节见[整体设计](docs/design-overview.zh-CN.md)，各算法的区别见[GRPO 及相关算法](docs/grpo-and-related-algorithms.zh-CN.md)。
@@ -39,14 +39,27 @@
 
 同步测速使用 E2B-it 和同一组四个 TPU v4 芯片。B 是每批问题数，每题生成 4 个回答，N 是回答长度上限；通过固定回答序列保持两边工作量相同。每个框架和生成后端的组合各运行两个独立进程，每个进程取第 7–12 次迭代耗时的中位数计算吞吐比。计时包含权重准备、生成、评分和参数更新，不含初始编译、周期性保存与评估。这些结果反映特定配置下的执行效率，不代表自然采样时的学习质量更好。
 
-下表单位为**秒/完整迭代**，每格依次列出两次独立运行的中位数，越小越快。
+**完整迭代对比（固定回答的同步 GRPO）。** 下表单位为秒/完整迭代，每格依次列出两次独立运行的中位数，越小越快。
 
 | 配置 | 本项目＋原生 rollout | Tunix＋原生 rollout | 本项目＋tpu-inference | Tunix＋tpu-inference |
 |---|---:|---:|---:|---:|
 | B8 / N1024 | **4.095 / 4.098** | 7.177 / 7.350 | 9.754 / 9.623 | 11.084 / 10.825 |
 | B16 / N2048 | **15.188 / 15.177** | 25.703 / 25.843 | 25.280 / 25.018 | 26.064 / 25.937 |
 
-比较方法、结论范围与后续优化思路见[从框架到 TPU 硬件的性能优化](docs/tpu-performance-optimization.zh-CN.md)。
+对本项目而言，接入 tpu-inference 后的完整迭代耗时在 B8 下是原生路径的 2.35–2.38 倍，在 B16 下是 1.65–1.66 倍；Tunix 在 B16 下则接近持平（约 +0.4%–1.4%）。
+
+上述同步 GRPO 对比运行在固定版本的环境（`JAX/jaxlib 0.11.2`、`libtpu 0.0.48`、`tpu-inference 0.0.0+g3b9743e` / `3b9743e8`、`vllm 0.0.0+g52e8596.tpu` / `52e85961`、`Tunix 9554917b`；上游 `tpu-inference` 后续已继续向 `vllm-jax` 演进），未包含下文的采样过滤优化。引擎配置为 `tensor_parallel_size=4`、`data_parallel_size=1`、`attn_dp_size=1`、`async_scheduling=False`、`enable_prefix_caching=False`、`enable_chunked_prefill=True`、`enforce_eager=True`、`block_size=128`、`num_gpu_blocks_override=512`、`logprobs_mode="raw_logprobs"`、`max_logprobs=1`，以及 TPU v4 实验性 `batched_rpa`（`USE_BATCHED_RPA_KERNEL=1`，attention kernel 内部使用 `DEFAULT` 矩阵乘精度）。在本项目 B16/N2048 的阶段拆解中（两次独立运行第 7–12 次迭代中位数），参数更新（learner）耗时几乎一致（原生 `8.118 / 8.119 s`，tpu-inference `8.146 / 8.149 s`），差距主要来自生成（`6.945 / 6.944 s` 对比 `16.187 / 15.945 s`）和权重准备/同步（`0.022 / 0.022 s` 对比 `0.722 / 0.702 s`）。另外，这组测速使用四芯片交替执行训练与生成的实验适配层，与 `train_grpo.py` 默认的两芯训练、两芯推理布局不同（详见[整体设计 §6.5](docs/design-overview.zh-CN.md#65-当前限制)）。
+
+**后续引擎优化（仅生成阶段）。** 跳过未启用的 top-k 和 top-p 采样过滤后，本项目调用 `LLM.generate` 的耗时降低了 **9.1%–14.1%**（Tunix 同样受益）。下表为两次独立运行中 `LLM.generate` 的稳态中位数耗时（单位：秒，已排除首次编译）：
+
+| 配置 | 框架 | 默认采样 | 条件过滤 | 耗时下降 |
+|---|---|---:|---:|---:|
+| B8 / N1024 | 本项目 | 7.709 / 7.625 | 6.619 / 6.802 | 14.1% / 10.8% |
+| B8 / N1024 | Tunix | 7.561 / 7.432 | 6.885 / 6.685 | 8.9% / 10.1% |
+| B16 / N2048 | 本项目 | 10.831 / 10.637 | 9.641 / 9.665 | 11.0% / 9.1% |
+| B16 / N2048 | Tunix | 10.733 / 10.747 | 9.793 / 9.903 | 8.8% / 7.9% |
+
+由于上面的固定回答基准采用单独的采样器绕过了这层过滤，该优化尚未体现在完整 GRPO 迭代数据中，目前也暂未合入公开代码。完整对比见[TPU 性能优化](docs/tpu-performance-optimization.zh-CN.md)，引擎优化细节见[tpu-inference 性能分析](docs/tpu-inference-performance.zh-CN.md)。
 
 **已知限制**
 
@@ -128,6 +141,7 @@ WANDB_PROJECT=gemma4_posttrain_jax \
 | [整体设计](docs/design-overview.zh-CN.md) | 数据如何经过模型、生成与训练，各模块如何管理参数、设备和持久状态 |
 | [GRPO 及相关算法](docs/grpo-and-related-algorithms.zh-CN.md) | 奖励怎样变成梯度，概率比裁剪和 Adam 怎样影响参数，各算法具体改了哪一步 |
 | [TPU 性能优化](docs/tpu-performance-optimization.zh-CN.md) | 两组同步 GRPO 性能比较，以及怎样从框架、编译器和指令执行继续优化 |
+| [tpu-inference 性能分析](docs/tpu-inference-performance.zh-CN.md) | 同步 GRPO 接入 tpu-inference 的耗时拆解与采样优化尝试 |
 
 
 `gemma4_posttrain_jax/` 是 Python 包，`scripts/` 提供运行命令，`examples/` 组合训练步骤，`tests/` 保存测试。运行生成的数据、日志和编译图保存在使用者指定的输出目录。

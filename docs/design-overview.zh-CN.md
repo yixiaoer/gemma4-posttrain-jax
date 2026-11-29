@@ -265,3 +265,5 @@ tpu-inference 依赖固定版本的推理引擎环境和 libtpu，因此实际�
 同步数组测试验证权重传输内容；另有两组 E2B 同步实验比较本项目和 Tunix 分别使用原生生成或同进程 tpu-inference 时的完整迭代成本。这组实验的引擎适配器让训练与推理轮流使用同一组四芯片，记录权重版本并在训练前释放闲置推理权重与 KV。每个进程运行 12 次更新，用于测量迭代耗时；完整保存、新进程恢复和长期质量需要单独验证。
 
 上述测速使用了专门的实验适配器。普通 `train_grpo.py` 的引擎配置默认是两芯片训练、两芯片推理，设备安排不同，不能直接套用这些测速数字。
+
+后续的采样优化实验运行在较新的环境（`JAX/jaxlib 0.11.2`、`libtpu 0.0.48`），并使用 `max_logprobs=1` 的 raw-logprob 模式；而当前公开代码锁定在 `JAX/jaxlib 0.11.0`、`libtpu 0.0.44`，`train_grpo.py` 默认配置为 `max_logprobs=128`。条件采样过滤和融合尝试目前尚未迁入公开代码，细节见[tpu-inference 性能分析](tpu-inference-performance.zh-CN.md)。

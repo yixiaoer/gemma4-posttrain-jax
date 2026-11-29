@@ -25,6 +25,8 @@ The CPU check verifies versions and matrix computation. The TPU check also runs 
 
 These installation commands are for the native JAX implementation. The tpu-inference adapter depends on pinned versions and source code; do not run these upgrade commands directly in an existing engine environment. The recommended engine configuration runs in the same process and synchronizes weights over ICI. Two-process and host-transfer configurations remain available as research controls. The integration is experimental; see the [design overview](design-overview.md) for the differences and supported scope.
 
+The default engine entry point uses two training chips and two inference chips and does not include the four-chip benchmark adapter or the later sampling optimizations. See [design overview §6.5](design-overview.md#65-current-limitations) for the environment differences and [tpu-inference performance](tpu-inference-performance.md) for the sampling optimization experiments.
+
 **Model:** Download `google/gemma-4-E2B-it` to a local directory containing its configuration, tokenizer, and safetensors weights. Replace `/path/to/e2b-snapshot` below with that directory.
 
 **Data:** The short SFT test includes its own question-answer pair. GRPO uses GSM8K and downloads it on the first run. With an existing cache, set `HF_HUB_OFFLINE=1` and `HF_DATASETS_OFFLINE=1` to run offline.

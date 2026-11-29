@@ -37,14 +37,27 @@ See the [design overview](docs/design-overview.md) for implementation details an
 
 The synchronous benchmarks use E2B-it on the same four TPU v4 chips. B is the number of prompts per batch, with four responses per prompt; N is the maximum response length. Fixed response sequences keep the workload equal. Each framework/backend combination runs in two independent processes, and throughput ratios use each process's median iteration time over iterations 7–12. Timing includes weight preparation, generation, reward scoring, and parameter updates, but excludes initial compilation, periodic checkpointing, and evaluation. These results measure execution efficiency under the stated configurations; they do not establish better learning quality under natural sampling.
 
-Times below are **seconds per complete iteration**. Each cell lists the medians from two independent runs; lower is faster.
+**Original benchmark: synchronous GRPO iterations with fixed responses.** Times are seconds per complete iteration; each cell lists the medians from two independent runs (lower is faster).
 
 | Configuration | This project + native rollout | Tunix + native rollout | This project + tpu-inference | Tunix + tpu-inference |
 |---|---:|---:|---:|---:|
 | B8 / N1024 | **4.095 / 4.098** | 7.177 / 7.350 | 9.754 / 9.623 | 11.084 / 10.825 |
 | B16 / N2048 | **15.188 / 15.177** | 25.703 / 25.843 | 25.280 / 25.018 | 26.064 / 25.937 |
 
-See [TPU performance optimization](docs/tpu-performance-optimization.md) for the comparison method, the scope of the conclusions, and directions for further optimization.
+For this project, the engine path takes 2.35–2.38× the native iteration time at B8 and 1.65–1.66× at B16, whereas Tunix is nearly unchanged at B16 (+0.4%–1.4%).
+
+These synchronous GRPO runs used `JAX/jaxlib 0.11.2`, `libtpu 0.0.48`, `tpu-inference 0.0.0+g3b9743e` (`3b9743e8`), `vllm 0.0.0+g52e8596.tpu` (`52e85961`), and `Tunix 9554917b` (upstream `tpu-inference` has since continued evolving toward `vllm-jax`), without the later sampling-filter optimization below. The engine ran with `tensor_parallel_size=4`, `data_parallel_size=1`, `attn_dp_size=1`, `async_scheduling=False`, `enable_prefix_caching=False`, `enable_chunked_prefill=True`, `enforce_eager=True`, `block_size=128`, `num_gpu_blocks_override=512`, `logprobs_mode="raw_logprobs"`, `max_logprobs=1`, and TPU v4 experimental `batched_rpa` (`USE_BATCHED_RPA_KERNEL=1`) with `DEFAULT` matmul precision inside the attention kernel. In this project's B16/N2048 runs (medians over iterations 7–12 across the two runs), the learner update stayed nearly the same (`8.118 / 8.119 s` native vs. `8.146 / 8.149 s` with tpu-inference), while generation took `6.945 / 6.944 s` vs. `16.187 / 15.945 s` and weight reshard/sync took `0.022 / 0.022 s` vs. `0.722 / 0.702 s`. Note that these benchmarks used a four-chip experimental adapter that alternates training and rollout on all four chips, whereas `train_grpo.py` defaults to two training chips and two inference chips (see [design overview §6.5](docs/design-overview.md#65-current-limitations)).
+
+**Subsequent engine optimization (generation only).** Skipping disabled top-k and top-p filters reduced this project's `LLM.generate` time by **9.1%–14.1%** (Tunix also benefited). Times below are warm medians in seconds across two independent runs (cold call excluded):
+
+| Configuration | Framework | Default sampling | Conditional filtering | Time reduction |
+|---|---|---:|---:|---:|
+| B8 / N1024 | This project | 7.709 / 7.625 | 6.619 / 6.802 | 14.1% / 10.8% |
+| B8 / N1024 | Tunix | 7.561 / 7.432 | 6.885 / 6.685 | 8.9% / 10.1% |
+| B16 / N2048 | This project | 10.831 / 10.637 | 9.641 / 9.665 | 11.0% / 9.1% |
+| B16 / N2048 | Tunix | 10.733 / 10.747 | 9.793 / 9.903 | 8.8% / 7.9% |
+
+Because the fixed-response benchmark above uses a separate sampler that bypasses these filters, this optimization is not reflected in the complete-iteration table and is not yet enabled in the public package. See [TPU performance optimization](docs/tpu-performance-optimization.md) for the full comparison and [tpu-inference performance](docs/tpu-inference-performance.md) for engine optimization details.
 
 **Known limitations**
 
@@ -126,6 +139,7 @@ The [quickstart](docs/quickstart.md) covers further options and checkpoint save 
 | [Design overview](docs/design-overview.md) | How data flows through generation and training, and how modules manage parameters, devices, and persistent state |
 | [GRPO and related algorithms](docs/grpo-and-related-algorithms.md) | How rewards become gradients, how clipping and Adam affect updates, and what each algorithm changes |
 | [TPU performance optimization](docs/tpu-performance-optimization.md) | Synchronous GRPO comparisons under two configurations, and optimization across frameworks, compilers, and instruction execution |
+| [tpu-inference performance](docs/tpu-inference-performance.md) | Where the tpu-inference overhead comes from in synchronous GRPO and sampling optimization experiments |
 
 `gemma4_posttrain_jax/` contains the Python package, `scripts/` provides command-line entry points, `examples/` combines training stages, and `tests/` contains tests. Generated data, logs, and compiled graphs go to the output directories specified by the user.
 

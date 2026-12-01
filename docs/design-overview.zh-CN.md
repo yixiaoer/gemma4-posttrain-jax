@@ -134,7 +134,7 @@ Pallas logprob 目前仅支持四设备 TPU v4、BF16 配置，作用于训练�
 
 - Microbatch：减少一次计算中同时处理的样本数量，降低激活等中间数据的内存需求。
 
-- Rematerialization（remat）：在反向传播时重新计算部分前向结果，避免长时间保存全部激活。
+- Rematerialization（remat）：在反向传播时重新计算部分前向结果，避免长时间保存全部激活。`scripts/train_grpo.py` 在启用 `--remat` 时默认使用 `--layer-remat-policy full`（重计算完整 decoder 层）；`--layer-remat-policy dots_saveable` 使用 `jax.checkpoint(..., prevent_cse=True, policy=jax.checkpoint_policies.dots_saveable)`，在保留矩阵乘法输出的同时继续重计算逐元素与激活部分。
 
 - Buffer donation：允许编译器复用调用后不再需要的输入缓冲区，减少额外的内存分配。
 
@@ -178,7 +178,7 @@ GRPO 只会在一轮的 μ 次更新全部完成后保存 checkpoint。这个时
 
 ### 5.2 数值后端与兼容性
 
-使用 Pallas logprob 时，checkpoint 元数据还会记录所使用的后端和数值实现版本。SFT 和 GRPO 在续训时都会检查这些信息，避免在没有明确处理数值差异的情况下切换实现。旧版本没有记录后端信息的 JAX checkpoint 仍可以恢复，但如果希望切换 logprob 后端，需要开始一次新的训练。
+使用 Pallas logprob 时，checkpoint 元数据还会记录所使用的后端和数值实现版本。SFT 和 GRPO 在续训时都会检查这些信息，避免在没有明确处理数值差异的情况下切换实现。旧版本没有记录后端信息的 JAX checkpoint 仍可以恢复，但如果希望切换 logprob 后端，需要开始一次新的训练。GRPO checkpoint 同样记录 `layer_remat_policy`（旧版未记录该字段的 checkpoint 默认按 `full` 处理），续训时拒绝在 `full` 与 `dots_saveable` 之间切换。
 
 当前恢复机制主要面向单主机和已经验证的设备配置。
 

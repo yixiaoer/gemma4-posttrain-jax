@@ -157,6 +157,8 @@ JAX_DEFAULT_MATMUL_PRECISION=highest .venv/bin/python scripts/train_grpo.py \
 
 When resuming, keep `--rollout-layout tp --tp-allreduce auto` and the other training settings unchanged. `auto` inherits the reduction mode actually used by the checkpoint. Independent evaluation also inherits the checkpoint's layout and reduction mode by default. CPU TP numerical checks use `--tp-allreduce xla`; the fused Pallas implementation requires a TPU.
 
+When `--remat` is enabled, you can also select the decoder-layer checkpoint policy via `--layer-remat-policy {full,dots_saveable}` (default `full`; `dots_saveable` retains matmul outputs and requires `--remat`). The selected policy is recorded in checkpoint `meta.json` and checked strictly on `--resume`; legacy checkpoints without `layer_remat_policy` default to `full`.
+
 TP generation uses the same checkpoint and evaluation mechanisms as the other native generation layouts. Keep the model, inputs, sampling parameters, and timing boundaries consistent when comparing layouts.
 
 ### Complete GSM8K experiment

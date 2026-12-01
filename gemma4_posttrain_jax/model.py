@@ -624,6 +624,7 @@ def forward_gemma4_text(
     cache_mode: Literal["prefill", "append"] = "prefill",
     layer_outputs: list[Array] | None = None,
     remat_layers: bool = False,
+    layer_remat_policy: Literal["full", "dots_saveable"] = "full",
     lora: Gemma4LoRAParams | None = None,
 ) -> tuple[Array, KVCache | None]:
     """Run the decoder and return ``(hidden after final norm, updated cache)``.
@@ -632,8 +633,11 @@ def forward_gemma4_text(
     the earlier tokens' mask lives in ``kv_cache.key_mask``. A fresh cache must use
     ``cache_mode="prefill"``; subsequent one-token calls use ``"append"``. ``layer_outputs`` is a
     debug hook that collects every decoder layer's output for parity tests.
+    ``layer_remat_policy`` is static and only takes effect when ``remat_layers`` is enabled.
     """
 
+    if layer_remat_policy not in ("full", "dots_saveable"):
+        raise ValueError(f"Unknown layer remat policy: {layer_remat_policy!r}")
     batch_size, num_queries = input_ids.shape
     if lora is not None and len(lora.layers) != len(params.layers):
         raise ValueError("LoRA层数与基础模型不一致")
@@ -706,7 +710,10 @@ def forward_gemma4_text(
         # This is a Python layer loop, so keep checkpoint's CSE prevention enabled.  Disabling it is
         # useful for scan bodies, but here XLA can otherwise merge the backward recomputation with
         # the original forward and retain the activations that rematerialization should release.
-        layer_fn = jax.checkpoint(run_layer) if remat_layers else run_layer
+        if remat_layers and layer_remat_policy == "dots_saveable":
+            layer_fn = jax.checkpoint(run_layer, prevent_cse=True, policy=jax.checkpoint_policies.dots_saveable)
+        else:
+            layer_fn = jax.checkpoint(run_layer) if remat_layers else run_layer
         x, layer_cache, shared_kv = layer_fn(layer, x, layer_input, shared_kv, None if lora is None else lora.layers[i])
         new_layer_caches.append(layer_cache)
         if layer_outputs is not None:

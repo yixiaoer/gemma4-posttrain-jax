@@ -256,6 +256,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--format-bonus", type=float, default=0.1)
     parser.add_argument("--freeze-embeddings", action="store_true")
     parser.add_argument("--remat", action="store_true")
+    parser.add_argument(
+        "--layer-remat-policy",
+        choices=("full", "dots_saveable"),
+        default="full",
+        help="static decoder-layer checkpoint policy; dots_saveable requires --remat",
+    )
     parser.add_argument("--vocab-chunk", type=int, default=8192)
     parser.add_argument("--sequence-chunk", type=int, default=256)
     parser.add_argument(
@@ -325,6 +331,8 @@ def parse_args() -> argparse.Namespace:
     from gemma4_posttrain_jax.inference_runtime import resolve_weight_sync_transport
 
     args = parser.parse_args()
+    if args.layer_remat_policy == "dots_saveable" and not args.remat:
+        parser.error("--layer-remat-policy dots_saveable requires --remat")
     if args.logprob_backend == "pallas":
         if (args.vocab_chunk, args.sequence_chunk) != (8192, 256):
             parser.error("Pallas logprob requires vocab-chunk=8192 and sequence-chunk=256")
@@ -413,6 +421,16 @@ def validate_resume_config(saved: Any, current: dict[str, Any]) -> None:
     if not isinstance(saved, dict):
         raise ValueError("checkpoint has no valid training configuration")
     restored = dict(saved)
+    current = dict(current)
+    # Legacy checkpoints used full layer rematerialization.
+    restored.setdefault("layer_remat_policy", "full")
+    current.setdefault("layer_remat_policy", "full")
+    for recorded in (restored, current):
+        policy = recorded["layer_remat_policy"]
+        if policy not in ("full", "dots_saveable"):
+            raise ValueError("checkpoint has an invalid layer_remat_policy")
+        if policy == "dots_saveable" and recorded.get("remat") is not True:
+            raise ValueError("dots_saveable checkpoint policy requires remat=true")
     if "kl_estimator" not in restored:
         if restored.get("beta") != 0:
             raise ValueError(
@@ -726,6 +744,7 @@ def main(*, cycle_observer: Callable[[int, Literal["start", "end"]], None] | Non
         "failure_reward": -1.0 if args.algorithm == "dapo" else 0.0,
         "freeze_embeddings": args.freeze_embeddings,
         "remat": args.remat,
+        "layer_remat_policy": args.layer_remat_policy,
         "vocab_chunk": args.vocab_chunk,
         "sequence_chunk": args.sequence_chunk,
         "seed": args.seed,
@@ -1061,6 +1080,7 @@ def main(*, cycle_observer: Callable[[int, Literal["start", "end"]], None] | Non
             sequence_chunk=args.sequence_chunk,
             microbatch_size=args.microbatch_size,
             remat_layers=args.remat,
+            layer_remat_policy=args.layer_remat_policy,
             mesh=mesh,
             logprob_backend=args.logprob_backend,
             lora=None if lora_config is None else prepare_lora_params(current.adapters_f32, lora_config),
@@ -1099,6 +1119,7 @@ def main(*, cycle_observer: Callable[[int, Literal["start", "end"]], None] | Non
             vocab_chunk=args.vocab_chunk,
             sequence_chunk=args.sequence_chunk,
             remat_layers=args.remat,
+            layer_remat_policy=args.layer_remat_policy,
             mesh=mesh,
             logprob_backend=args.logprob_backend,
             beta=args.beta,

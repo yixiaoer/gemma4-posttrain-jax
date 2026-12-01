@@ -17,7 +17,7 @@
 | SFT 与强化学习 | 提供 SFT、GRPO、Dr. GRPO、DAPO、GSPO-token 和 RLOO 训练入口；支持可选 KL 正则、多次更新和 DAPO 动态补采，组合限制见[GRPO 及相关算法](docs/grpo-and-related-algorithms.zh-CN.md) |
 | 原生文本生成 | prefill 和 KV cache 解码，滑窗层使用环形缓存；通用采样器支持 greedy、温度采样、top-k 和 top-p。TP 生成支持 greedy 或完整词表采样，可用于训练、恢复和评估 |
 | 训练 logprob | 沿 token 和词表分块，在线累计 log-sum-exp，反向重计算；支持显式词表并行，无需保存完整的三维 logits。GRPO 只对回答对应的 hidden 计算 logprob |
-| 分片与内存管理 | 单主机 FSDP 风格的参数、梯度和优化器状态分片；FP32 主参数、BF16 计算；支持微批次、可选层重计算和 buffer donation。原生生成可选 replicated、FSDP 或 TP 布局；四芯片 TP 提供归约与归一化等融合算子 |
+| 分片与内存管理 | 单主机 FSDP 风格的参数、梯度和优化器状态分片；FP32 主参数、BF16 计算；支持微批次、可选层重计算（默认 `full`，可通过 `--layer-remat-policy` 选用 `dots_saveable`）和 buffer donation。原生生成可选 replicated、FSDP 或 TP 布局；四芯片 TP 提供归约与归一化等融合算子 |
 | LoRA | 实现 attention Q/K/V/O 投影的适配器，接入原生 GRPO 训练、保存、恢复和独立评估 |
 | tpu-inference | 实验性生成后端，推荐同进程接入并通过 ICI 向推理芯片同步权重；双进程方案（经主机中转或共用分布式运行时）仅保留为开发对照，区别与配置见[整体设计](docs/design-overview.zh-CN.md) |
 | 保存与恢复 | 分块写出设备数组，保存参数、优化器状态及续训所需的随机配置和数据位置；按目标分片加载，提供连续训练与新进程续训的比较脚本 |

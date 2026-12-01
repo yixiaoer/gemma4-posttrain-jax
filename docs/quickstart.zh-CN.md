@@ -157,6 +157,8 @@ JAX_DEFAULT_MATMUL_PRECISION=highest .venv/bin/python scripts/train_grpo.py \
 
 恢复时继续指定 `--rollout-layout tp --tp-allreduce auto`，并保持其它训练配置一致；`auto` 会继承 checkpoint 中实际使用的归约方式。独立评估默认继承 checkpoint 的布局与归约方式。CPU 的 TP 数值检查使用 `--tp-allreduce xla`；融合 Pallas 路径需要 TPU。
 
+启用 `--remat` 时，还可通过 `--layer-remat-policy {full,dots_saveable}` 选择 decoder 层的重计算策略（默认 `full`；`dots_saveable` 会保留矩阵乘法输出，且必须同时开启 `--remat`）。该选项会写入 checkpoint 的 `meta.json`，并在 `--resume` 时严格校验；旧版未记录 `layer_remat_policy` 的 checkpoint 默认按 `full` 处理。
+
 TP 生成使用与其他原生生成布局相同的 checkpoint 和评估机制。比较不同布局的性能时，应保持模型、输入、采样参数和计时范围一致。
 
 ### 运行完整的 GSM8K 示例

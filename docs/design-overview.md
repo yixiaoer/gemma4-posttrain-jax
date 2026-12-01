@@ -129,7 +129,7 @@ Pallas logprobs currently support four TPU v4 devices with BF16 and affect train
 Several techniques address different sources of memory use:
 
 - **Microbatches** reduce the number of samples processed together and the memory needed for activations and other intermediates.
-- **Rematerialization (remat)** recomputes selected forward results during backpropagation instead of retaining all activations.
+- **Rematerialization (remat)** recomputes selected forward results during backpropagation instead of retaining all activations. In `scripts/train_grpo.py`, `--remat` defaults to `--layer-remat-policy full` (recomputing each decoder layer); `--layer-remat-policy dots_saveable` uses `jax.checkpoint(..., prevent_cse=True, policy=jax.checkpoint_policies.dots_saveable)` to retain matmul outputs while still rematerializing elementwise and activation work.
 - **Buffer donation** lets the compiler reuse input buffers that are no longer needed after a call.
 
 Memory and runtime measurements use training functions that perform the actual Adam update. Diagnostic functions that return complete gradients are measured separately so that their overhead is not attributed to normal training.
@@ -172,7 +172,7 @@ On restart, the new process recreates the device mesh, target sharding, and comp
 
 ### 5.2 Numerical backends and compatibility
 
-When Pallas logprobs are used, checkpoint metadata also records the backend and numerical implementation version. Both SFT and GRPO check these during recovery to prevent unintentional changes in numerical behavior. Older JAX checkpoints without backend metadata remain loadable, but changing the logprob backend requires a new training run.
+When Pallas logprobs are used, checkpoint metadata also records the backend and numerical implementation version. Both SFT and GRPO check these during recovery to prevent unintentional changes in numerical behavior. Older JAX checkpoints without backend metadata remain loadable, but changing the logprob backend requires a new training run. GRPO checkpoints likewise record `layer_remat_policy` (legacy checkpoints default to `full`), and resuming rejects switching between `full` and `dots_saveable` mid-run.
 
 Recovery currently targets a single host and validated device configurations. Multi-host checkpointing, identical training trajectories after changing device layouts, recovery during decoding, and restoration of asynchronous generation queues all require further implementation and validation.
 

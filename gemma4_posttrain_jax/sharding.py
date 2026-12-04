@@ -253,3 +253,19 @@ def tree_shardings(tree: Any) -> Any:
     """Extract the array-sharding pytree used for explicit ``jit`` input/output contracts."""
 
     return jax.tree.map(lambda x: x.sharding, tree)
+
+
+def stage_host_array(value: Any, layout: NamedSharding) -> Array:
+    """Slice on the host to avoid a transient full-weight allocation on the first device."""
+    host = np.asarray(value)
+    indices = layout.addressable_devices_indices_map(host.shape)
+    devices = list(layout.addressable_devices)
+    if not devices or set(devices) != set(indices):
+        raise ValueError("host staging requires a complete addressable-device mapping")
+    shards = []
+    for device in devices:
+        part = np.asarray(host[indices[device]])
+        if part.ndim:
+            part = np.ascontiguousarray(part)
+        shards.append(jax.device_put(part, device).block_until_ready())
+    return cast(Array, jax.make_array_from_single_device_arrays(host.shape, layout, shards).block_until_ready())

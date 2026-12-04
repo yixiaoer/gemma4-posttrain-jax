@@ -8,6 +8,7 @@ import os
 import shutil
 import uuid
 from collections.abc import Generator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from functools import lru_cache
 from itertools import product
@@ -26,6 +27,7 @@ FORMAT_NAME = "gemma4_posttrain_jax-train-state"
 LEGACY_FORMAT_NAMES = frozenset({"gemma4-rl-jax-train-state"})
 FORMAT_VERSION = 1
 _CHECKPOINT_CHUNK_BYTES = 64 * 2**20
+_SAVE_WORKERS = 16
 
 
 def _flatten_named(tree: Any) -> tuple[list[str], list[Any], Any]:
@@ -160,12 +162,36 @@ def _write_leaf(file: BinaryIO, leaf: Any) -> None:
             del view, block
 
 
+class _PositionedWriter:
+    """Write a tensor's disjoint file region using positioned writes."""
+
+    def __init__(self, fd: int, offset: int) -> None:
+        self.fd = fd
+        self.position = offset
+
+    def write(self, data: Any) -> int:
+        view = memoryview(data).cast("B")
+        done = 0
+        while done < len(view):
+            count = os.pwrite(self.fd, view[done:], self.position + done)
+            if count <= 0:
+                raise OSError("checkpoint tensor write made no progress")
+            done += count
+        self.position += done
+        return done
+
+
 def _save_arrays(names: list[str], leaves: list[Any], path: Path) -> list[dict[str, Any]]:
-    """Write standard safetensors one array at a time; build the header from shapes and dtypes only."""
+    """Write standard safetensors with a header derived from shapes and dtypes.
+
+    Tensor offsets allow parallel readback and disjoint writes. At most
+    ``_SAVE_WORKERS`` bounded blocks are held on the host at once.
+    """
 
     header: dict[str, Any] = {"__metadata__": {"format": FORMAT_NAME}}
     offset = 0
     ordered = sorted(zip(names, leaves, strict=True), key=lambda item: (-np.dtype(item[1].dtype).itemsize, item[0]))
+    starts = []
     for name, leaf in ordered:
         dtype = np.dtype(leaf.dtype)
         size = math.prod(leaf.shape) * dtype.itemsize
@@ -174,15 +200,37 @@ def _save_arrays(names: list[str], leaves: list[Any], path: Path) -> list[dict[s
             "shape": list(leaf.shape),
             "data_offsets": [offset, offset + size],
         }
+        starts.append(offset)
         offset += size
     encoded = json.dumps(header, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     encoded += b" " * (-len(encoded) % 8)
+    data_start = 8 + len(encoded)
     with path.open("wb") as file:
         file.write(len(encoded).to_bytes(8, "little"))
         file.write(encoded)
-        for _, leaf in ordered:
-            _write_leaf(file, leaf)
-        if file.tell() != 8 + len(encoded) + offset:
+        file.flush()
+        fd = file.fileno()
+
+        def write(item: tuple[int, Any]) -> int:
+            start, leaf = item
+            writer = _PositionedWriter(fd, data_start + start)
+            _write_leaf(cast(BinaryIO, writer), leaf)
+            return writer.position - data_start - start
+
+        items = [(start, leaf) for start, (_, leaf) in zip(starts, ordered, strict=True)]
+        if hasattr(os, "pwrite"):
+            with ThreadPoolExecutor(max_workers=max(1, _SAVE_WORKERS)) as pool:
+                written = list(pool.map(write, items))
+        else:
+            # Platforms without positioned writes use the same bounded serial writer.
+            written = []
+            for _, leaf in ordered:
+                before = file.tell()
+                _write_leaf(file, leaf)
+                written.append(file.tell() - before)
+            file.flush()
+        expected = [math.prod(leaf.shape) * np.dtype(leaf.dtype).itemsize for _, leaf in ordered]
+        if written != expected or os.fstat(fd).st_size != data_start + offset:
             raise OSError("checkpoint file size differs from tensor header")
     return [
         {

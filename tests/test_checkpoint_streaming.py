@@ -15,6 +15,19 @@ from safetensors.numpy import load_file, save_file
 from gemma4_posttrain_jax import checkpoint
 
 
+def test_positioned_and_serial_writes_have_identical_bytes(tmp_path, monkeypatch):
+    state = {
+        "empty": np.empty((0, 3), np.float32),
+        "scalar": np.asarray(2, np.int32),
+        "bf16": np.asarray([0.25, -1.5, 3], dtype=ml_dtypes.bfloat16),
+        "matrix": np.arange(120, dtype=np.float32).reshape(10, 12),
+    }
+    parallel = checkpoint.save_train_state(state, tmp_path / "parallel", metadata={})
+    monkeypatch.delattr(checkpoint.os, "pwrite", raising=False)
+    serial = checkpoint.save_train_state(state, tmp_path / "serial", metadata={})
+    assert (parallel / "state.safetensors").read_bytes() == (serial / "state.safetensors").read_bytes()
+
+
 def test_streamed_state_is_readable_by_standard_library_and_legacy_loader(tmp_path):
     state = {
         "bf16": np.asarray([0.25, -1.5, 3], dtype=ml_dtypes.bfloat16),

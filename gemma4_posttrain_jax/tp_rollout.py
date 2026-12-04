@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import jax
 import jax.numpy as jnp
@@ -35,6 +35,7 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
 from gemma4_posttrain_jax.chunked_prefill import chunked_prefill
+from gemma4_posttrain_jax.lora import AttentionLoRAParams, Gemma4LoRAParams, LowRankParams, forward_lora_projection
 from gemma4_posttrain_jax.model import (
     FULL,
     SLIDING,
@@ -61,6 +62,9 @@ from gemma4_posttrain_jax.model import (
     update_cache_mask,
 )
 from gemma4_posttrain_jax.sampler import RolloutBatch, SamplerConfig, _is_eos
+
+if TYPE_CHECKING:
+    from gemma4_posttrain_jax.continuous_batching import ContinuousBatcher
 
 DP_AXIS = "dp"
 TP_AXIS = "tp"
@@ -182,38 +186,35 @@ def tp_param_specs(params: Gemma4TextParams, *, attention_rows: bool = False) ->
     ``attention_rows`` replicates the query and output projections (attention split by rows).
     """
 
-    # Reuse parameter containers for a sharding tree whose leaves are PartitionSpec objects.
-    spec = cast(Any, P)
-
-    def spec_or_none(value: Any, spec: P) -> Any:
+    def spec_or_none(value: Any, spec: P) -> P | None:
         return None if value is None else spec
 
-    norm = RMSNormParams(spec())
+    norm = RMSNormParams(P())
 
     def layer_spec(layer: DecoderLayerParams) -> DecoderLayerParams:
         attention = layer.attention
         return DecoderLayerParams(
             input_norm=norm,
             attention=AttentionParams(
-                q_proj=spec() if attention_rows else spec(None, TP_AXIS, None, None),
-                k_proj=spec_or_none(attention.k_proj, spec()),
-                v_proj=spec_or_none(attention.v_proj, spec()),
-                o_proj=spec() if attention_rows else spec(TP_AXIS, None, None, None),
+                q_proj=P() if attention_rows else P(None, TP_AXIS, None, None),
+                k_proj=spec_or_none(attention.k_proj, P()),
+                v_proj=spec_or_none(attention.v_proj, P()),
+                o_proj=P() if attention_rows else P(TP_AXIS, None, None, None),
                 q_norm=norm,
                 k_norm=None if attention.k_norm is None else norm,
             ),
             post_attention_norm=norm,
             pre_feedforward_norm=norm,
-            mlp=MLPParams(spec(None, TP_AXIS), spec(None, TP_AXIS), spec(TP_AXIS, None)),
+            mlp=MLPParams(P(None, TP_AXIS), P(None, TP_AXIS), P(TP_AXIS, None)),
             post_feedforward_norm=norm,
-            per_layer_input=None if layer.per_layer_input is None else PerLayerInputParams(spec(), spec(), norm),
-            layer_scalar=spec(),
+            per_layer_input=None if layer.per_layer_input is None else PerLayerInputParams(P(), P(), norm),
+            layer_scalar=P(),
         )
 
     return Gemma4TextParams(
-        embed_tokens=spec(TP_AXIS, None),
-        embed_tokens_per_layer=spec_or_none(params.embed_tokens_per_layer, spec(TP_AXIS, None, None)),
-        per_layer_model_projection=spec_or_none(params.per_layer_model_projection, spec()),
+        embed_tokens=P(TP_AXIS, None),
+        embed_tokens_per_layer=spec_or_none(params.embed_tokens_per_layer, P(TP_AXIS, None, None)),
+        per_layer_model_projection=spec_or_none(params.per_layer_model_projection, P()),
         per_layer_projection_norm=None if params.per_layer_projection_norm is None else norm,
         layers=tuple(layer_spec(layer) for layer in params.layers),
         final_norm=norm,
@@ -224,10 +225,53 @@ def tp_cache_specs(cache: KVCache, *, attention_rows: bool = False) -> KVCache:
     """Cache rows split over ``dp`` and replicated over ``tp``; with ``attention_rows`` the K/V rows are split
     over ``(dp, tp)`` while the key mask stays split over ``dp`` only."""
 
-    spec = cast(Any, P)
-    rows = spec((DP_AXIS, TP_AXIS)) if attention_rows else spec(DP_AXIS)
+    rows = P((DP_AXIS, TP_AXIS)) if attention_rows else P(DP_AXIS)
     layers = tuple(None if layer is None else LayerKVCache(rows, rows) for layer in cache.layers)
-    return KVCache(layers, spec(DP_AXIS), spec(DP_AXIS) if cache.length.ndim else spec())
+    return KVCache(layers, P(DP_AXIS), P(DP_AXIS) if cache.length.ndim else P())
+
+
+def tp_lora_param_specs(lora: Gemma4LoRAParams) -> Gemma4LoRAParams:
+    """Prepared FP32 adapters: split Q outputs and O inputs; replicate rank and KV axes."""
+    return Gemma4LoRAParams(
+        tuple(
+            AttentionLoRAParams(
+                None if layer.q_proj is None else LowRankParams(P(), P(None, TP_AXIS)),
+                None if layer.k_proj is None else LowRankParams(P(), P()),
+                None if layer.v_proj is None else LowRankParams(P(), P()),
+                None if layer.o_proj is None else LowRankParams(P(TP_AXIS, None), P()),
+            )
+            for layer in lora.layers
+        )
+    )
+
+
+def _check_tp_lora(params: Gemma4TextParams, lora: Gemma4LoRAParams | None, mesh: Mesh, *, allreduce: str) -> None:
+    """Direct TP2/TP4 XLA only; callers scale B with prepare_lora_params, never merge the base."""
+    if lora is None:
+        return
+    if mesh.shape[TP_AXIS] not in (2, 4) or allreduce != "xla":
+        raise ValueError("direct LoRA rollout requires TP2 or TP4 and xla head-split attention")
+    if len(lora.layers) != len(params.layers) or not jax.tree.leaves(lora):
+        raise ValueError("direct LoRA requires matching layers and at least one actual adapter")
+    for source, layer in zip(params.layers, lora.layers, strict=True):
+        for name in AttentionLoRAParams._fields:
+            adapter, weight = getattr(layer, name), getattr(source.attention, name)
+            if adapter is None:
+                continue
+            if weight is None:
+                raise ValueError("an adapter cannot add a projection absent from the base model")
+            inputs = math.prod(weight.shape[:-1]) if name == "o_proj" else weight.shape[0]
+            outputs = weight.shape[-1] if name == "o_proj" else math.prod(weight.shape[1:])
+            if (
+                adapter.a.ndim != 2
+                or adapter.b.ndim != 2
+                or adapter.a.shape[0] != inputs
+                or adapter.b.shape != (adapter.a.shape[1], outputs)
+                or adapter.a.shape[1] < 1
+                or adapter.a.dtype != jnp.float32
+                or adapter.b.dtype != jnp.float32
+            ):
+                raise ValueError("direct TP LoRA requires original-shape FP32 A/B matrices")
 
 
 def _init_cache(config: Gemma4TextConfig, rows: int, capacity: int, dtype: Any, row_split: int = 1) -> KVCache:
@@ -274,7 +318,7 @@ def _tp_sum(x: Array, allreduce: str) -> Array:
 
         flat = x.astype(jnp.float32).reshape(-1, x.shape[-1])
         return one_shot_psum(flat, TP_AXIS, other_axes=(DP_AXIS,)).reshape(x.shape).astype(x.dtype)
-    return cast(Array, lax.psum(x, TP_AXIS))
+    return lax.psum(x, TP_AXIS)
 
 
 def _check_allreduce(allreduce: str, mesh: Mesh) -> None:
@@ -444,6 +488,7 @@ def _attention(
     decode_ranges: tuple[Array, Array] | None = None,
     decode_window: tuple[Array, tuple[tuple[int, int], ...]] | None = None,
     row_split: int = 1,
+    lora: AttentionLoRAParams | None = None,
 ) -> tuple[Array, LayerKVCache | None]:
     """Same formulas as ``model.forward_attention`` with local query heads and one reduction.
 
@@ -464,6 +509,8 @@ def _attention(
     layer_type = config.layer_types[layer_index]
     eps = config.rms_norm_eps
     dtype = seq.dtype
+    if lora is not None and (row_split != 1 or allreduce != "xla" or not reduce):
+        raise ValueError("direct LoRA requires unfused head-split attention with its normal output reduction")
     if row_split > 1:
         if decode_ranges is not None or decode_window is not None:
             raise ValueError("attention split by rows covers the XLA attention only")
@@ -477,6 +524,7 @@ def _attention(
         if cache_length.ndim:
             cache_length = mine(cache_length)
     q = jnp.einsum("bsm,mrhd->bsrhd", seq, params.q_proj)
+    q = forward_lora_projection(None if lora is None else lora.q_proj, seq, q)
     q = forward_rms_norm(params.q_norm, q, eps)
     q = forward_rotary_embedding(q, rotary_values)
 
@@ -487,6 +535,8 @@ def _attention(
         assert params.k_proj is not None and params.v_proj is not None
         k = jnp.einsum("btm,mhd->bthd", seq, params.k_proj)
         v = jnp.einsum("btm,mhd->bthd", seq, params.v_proj)
+        k = forward_lora_projection(None if lora is None else lora.k_proj, seq, k)
+        v = forward_lora_projection(None if lora is None else lora.v_proj, seq, v)
         k = forward_rms_norm(params.k_norm, k, eps)
         k = forward_rotary_embedding(k, rotary_values)
         v = forward_rms_norm(None, v, eps)
@@ -532,7 +582,16 @@ def _attention(
         # Rounding commutes with gathering the complete rows, so gather them in bf16.
         gathered = lax.all_gather(partial.astype(dtype), TP_AXIS, axis=0, tiled=True)
         return (gathered if reduce else partial), new_cache
-    return (_reduced(partial, dtype, allreduce) if reduce else partial), new_cache
+    projected = _reduced(partial, dtype, allreduce) if reduce else partial
+    if lora is not None and lora.o_proj is not None:
+        # Preserve the base BF16 rounding boundary before adding the FP32 adapter.
+        # Reduce only the rank-sized intermediate, never a gathered full weight.
+        adapter = lora.o_proj
+        flat = out.astype(adapter.a.dtype).reshape(out.shape[0], out.shape[1], -1)
+        low_rank = lax.psum(flat @ adapter.a, TP_AXIS)
+        update = (low_rank @ adapter.b).reshape(projected.shape)
+        projected = (projected.astype(update.dtype) + update).astype(projected.dtype)
+    return projected, new_cache
 
 
 def _mlp(params: MLPParams, x: Array, allreduce: str = "xla", reduce: bool = True, high: bool = False) -> Array:
@@ -574,6 +633,7 @@ def tp_forward_text(
     decode_kernel: bool = False,
     decode_windows: tuple[tuple[int, int], ...] = (),
     row_split: int = 1,
+    lora: Gemma4LoRAParams | None = None,
 ) -> tuple[Array, KVCache]:
     """Per-device decoder pass mirroring ``model.forward_gemma4_text`` with a cache.
 
@@ -593,7 +653,7 @@ def tp_forward_text(
     per_layer_inputs = None
     if config.hidden_size_per_layer_input:
         width = config.hidden_size_per_layer_input
-        token_part = _vocab_lookup(cast(Array, params.embed_tokens_per_layer), input_ids, allreduce)
+        token_part = _vocab_lookup(params.embed_tokens_per_layer, input_ids, allreduce)
         token_part = token_part * jnp.asarray(math.sqrt(width), token_part.dtype)
         context = jnp.einsum("bsm,mlp->bslp", x, params.per_layer_model_projection)
         context = _scale(context, config.hidden_size**-0.5)
@@ -623,7 +683,7 @@ def tp_forward_text(
     decode_ranges = None
     if decode_kernel and cache_mode == "append":
         if kv_cache.length.ndim:
-            raise ValueError("当前 decode attention kernel 只支持同步标量位置")
+            raise ValueError("the decode attention kernel currently requires a shared scalar position")
         # First real slot of each row (prompts are left-padded) and the slots written after this append.
         decode_ranges = (jnp.argmax(key_mask, axis=1).astype(jnp.int32), kv_cache.length + queries)
     # Fusing needs the one-shot kernel, i.e. a small hidden state (decode).
@@ -680,6 +740,7 @@ def tp_forward_text(
             decode_ranges=decode_ranges,
             decode_window=decode_window,
             row_split=1 if row_local else row_split,
+            lora=None if lora is None else lora.layers[i],
         )
         if fuse:
             if allreduce.startswith("one_shot_fused_mlp") and rows >= MLP_KERNEL_MIN_ROWS:
@@ -698,7 +759,7 @@ def tp_forward_text(
                 x, h = _norm_gather(h, residual, layer.post_attention_norm, layer.pre_feedforward_norm, eps)
                 h = _mlp(layer.mlp, h, allreduce, reduce=False, high="_high" in allreduce)
             else:
-                x, mlp_input = _reduced_norm_residual(
+                x, h = _reduced_norm_residual(
                     h,
                     residual,
                     layer.post_attention_norm,
@@ -707,7 +768,7 @@ def tp_forward_text(
                     exchange_dtype=exchange,
                     algorithm=first_merge,
                 )
-                h = _mlp(layer.mlp, cast(Array, mlp_input), allreduce, reduce=False, high="_high" in allreduce)
+                h = _mlp(layer.mlp, h, allreduce, reduce=False, high="_high" in allreduce)
             following = params.layers[i + 1].input_norm if i + 1 < len(params.layers) else params.final_norm
             x, normalized = _reduced_norm_residual(
                 h,
@@ -766,7 +827,7 @@ def tp_score_targets(local_logits: Array, targets: Array) -> Array:
     valid = (local >= 0) & (local < rows)
     picked = jnp.take_along_axis(shifted, jnp.clip(local, 0, rows - 1)[..., None], axis=-1)[..., 0]
     picked = lax.psum(jnp.where(valid, picked, 0.0), TP_AXIS)
-    return cast(Array, picked - normalizer[..., 0])
+    return picked - normalizer[..., 0]
 
 
 # --- shard_map entry points -------------------------------------------------------------------------
@@ -802,6 +863,7 @@ def _prefill_logits(
     row_split: int = 1,
     cache_prompt_width: int | None = None,
     prefill_chunk_size: int = 0,
+    lora: Gemma4LoRAParams | None = None,
 ) -> tuple[Array, KVCache]:
     """Prefill (inside ``shard_map``) and the float32 local logits of the last prompt position.
 
@@ -821,7 +883,7 @@ def _prefill_logits(
     width = ids.shape[1]
     physical_width = width if cache_prompt_width is None else cache_prompt_width
     if physical_width < width:
-        raise ValueError("cache_prompt_width 不能小于实际 prefill 宽度")
+        raise ValueError("cache_prompt_width cannot be smaller than the actual prefill width")
     dtype = current.embed_tokens.dtype
     candidates = sorted({w for w in widths if 0 < w < width}) + [width]
 
@@ -834,7 +896,7 @@ def _prefill_logits(
 
                 def run_chunk(ids, positions, mask, kv):
                     return tp_forward_text(
-                        current, config, ids, positions, mask, kv, cache_mode="extend", row_split=row_split
+                        current, config, ids, positions, mask, kv, cache_mode="extend", row_split=row_split, lora=lora
                     )
 
                 hidden, cache = chunked_prefill(
@@ -850,6 +912,7 @@ def _prefill_logits(
                     cache,
                     cache_mode="prefill",
                     row_split=row_split,
+                    lora=lora,
                 )
             if vocab_kernel:
                 return hidden[:, -1], cache
@@ -877,6 +940,7 @@ def tp_prefill(
     prefill_chunk_size: int = 0,
     prefill_widths: tuple[int, ...] = (),
     attention_rows: bool = False,
+    lora: Gemma4LoRAParams | None = None,
 ) -> tuple[Array, KVCache]:
     """Prefill on the TP mesh; returns last-position local logits and the cache (rows over ``dp``).
 
@@ -884,6 +948,7 @@ def tp_prefill(
     the logits are then float32. ``attention_rows`` splits attention (and the cache rows) by rows.
     """
 
+    _check_tp_lora(params, lora, mesh, allreduce="xla_rows" if attention_rows else "xla")
     batch, width = prompt_ids.shape
     physical_width = width if cache_prompt_width is None else cache_prompt_width
     dp = mesh.shape[DP_AXIS]
@@ -893,7 +958,7 @@ def tp_prefill(
     )
     cache_specs = tp_cache_specs(template, attention_rows=attention_rows)
 
-    def body(current: Any, ids: Array, mask: Array) -> tuple[Array, KVCache]:
+    def body(current: Any, ids: Array, mask: Array, adapters=None) -> tuple[Array, KVCache]:
         if prefill_widths or cache_prompt_width is not None or prefill_chunk_size:
             logits, cache = _prefill_logits(
                 current,
@@ -905,22 +970,33 @@ def tp_prefill(
                 cache_prompt_width=physical_width,
                 prefill_chunk_size=prefill_chunk_size,
                 row_split=row_split,
+                lora=adapters,
             )
             return logits[:, None, :], cache
         dtype = current.embed_tokens.dtype
         cache = _init_cache(config, ids.shape[0], width + max_new_tokens, dtype, row_split)
         hidden, cache = tp_forward_text(
-            current, config, ids, _position_ids(mask), mask, cache, cache_mode="prefill", row_split=row_split
+            current,
+            config,
+            ids,
+            _position_ids(mask),
+            mask,
+            cache,
+            cache_mode="prefill",
+            row_split=row_split,
+            lora=adapters,
         )
         return tp_local_logits(current, config, hidden[:, -1:]), cache
 
+    extra_specs = () if lora is None else (tp_lora_param_specs(lora),)
+    extra_inputs = () if lora is None else (lora,)
     return jax.shard_map(
         body,
         mesh=mesh,
-        in_specs=(param_specs, P(DP_AXIS), P(DP_AXIS)),
+        in_specs=(param_specs, P(DP_AXIS), P(DP_AXIS), *extra_specs),
         out_specs=(P(DP_AXIS, None, TP_AXIS), cache_specs),
         check_vma=False,
-    )(params, prompt_ids, prompt_mask)
+    )(params, prompt_ids, prompt_mask, *extra_inputs)
 
 
 def tp_fixed_history(
@@ -938,17 +1014,23 @@ def tp_fixed_history(
     decode_kernel: bool = False,
     decode_window_step: int = 0,
     decode_window_lower: int = 256,
+    lora: Gemma4LoRAParams | None = None,
 ) -> tuple[Array, KVCache]:
     """TP version of ``reverse.rollout.fixed_history_decode`` (same append/score order)."""
 
     _check_allreduce(allreduce, mesh)
+    _check_tp_lora(params, lora, mesh, allreduce=allreduce)
+    if lora is not None and (decode_kernel or decode_window_step):
+        raise ValueError("direct LoRA history controls use original XLA attention only")
     rows_mode = attention_rows(allreduce)
     row_split = mesh.shape[TP_AXIS] if rows_mode else 1
     cache_specs = tp_cache_specs(cache, attention_rows=rows_mode)
     capacity = cache.key_mask.shape[1]
     windows = decode_window_list(capacity - completion_ids.shape[1], capacity, decode_window_step, decode_window_lower)
 
-    def body(current: Any, kv: KVCache, ids: Array, mask: Array, lengths: Array) -> tuple[Array, KVCache]:
+    def body(
+        current: Any, kv: KVCache, ids: Array, mask: Array, lengths: Array, adapters=None
+    ) -> tuple[Array, KVCache]:
         current = _row_norm_weights(current, allreduce)
 
         def step(state: KVCache, index: Array) -> tuple[KVCache, Array]:
@@ -967,6 +1049,7 @@ def tp_fixed_history(
                 decode_kernel=decode_kernel,
                 decode_windows=windows,
                 row_split=row_split,
+                lora=adapters,
             )
             logits = tp_local_logits(current, config, hidden)[:, -1]
             next_tokens = lax.dynamic_slice_in_dim(ids, index + 1, 1, axis=1)[:, 0]
@@ -977,13 +1060,15 @@ def tp_fixed_history(
         final, scores = lax.scan(step, kv, jnp.arange(reference_length - 1, dtype=jnp.int32))
         return scores.T, final
 
+    extra_specs = () if lora is None else (tp_lora_param_specs(lora),)
+    extra_inputs = () if lora is None else (lora,)
     return jax.shard_map(
         body,
         mesh=mesh,
-        in_specs=(param_specs, cache_specs, P(DP_AXIS), P(DP_AXIS), P(DP_AXIS)),
+        in_specs=(param_specs, cache_specs, P(DP_AXIS), P(DP_AXIS), P(DP_AXIS), *extra_specs),
         out_specs=(P(DP_AXIS), cache_specs),
         check_vma=False,
-    )(params, cache, completion_ids, completion_mask, prompt_lengths)
+    )(params, cache, completion_ids, completion_mask, prompt_lengths, *extra_inputs)
 
 
 def tp_shardings(mesh: Mesh, specs: Any) -> Any:
@@ -1057,9 +1142,7 @@ def tp_sample_token(
     if temperature <= 0:
         token = _global_argmax(logits32)
     else:
-        noise = gumbel_slice(
-            key, row_offset, lax.axis_index(TP_AXIS) * width, cast(tuple[int, int], logits32.shape), vocab_size
-        )
+        noise = gumbel_slice(key, row_offset, lax.axis_index(TP_AXIS) * width, logits32.shape, vocab_size)
         token = _global_argmax(noise + logits32 / temperature)
     local = token - lax.axis_index(TP_AXIS) * width
     valid = (local >= 0) & (local < width)
@@ -1131,6 +1214,7 @@ def _decode_loop(
     decode_window_lower: int = 256,
     vocab_kernel: bool | str = False,
     row_split: int = 1,
+    lora: Gemma4LoRAParams | None = None,
 ) -> tuple[Array, Array, Array, Array]:
     """The sampling loop of ``tp_generate`` after the prefill (inside ``shard_map``).
 
@@ -1149,7 +1233,7 @@ def _decode_loop(
     prompt_lengths = jnp.sum(mask, axis=-1, dtype=jnp.int32)
 
     def any_global(flags: Array) -> Array:
-        return cast(Array, lax.psum(jnp.any(flags).astype(jnp.int32), DP_AXIS) > 0)
+        return lax.psum(jnp.any(flags).astype(jnp.int32), DP_AXIS) > 0
 
     state = (
         jnp.zeros((), jnp.int32),
@@ -1165,7 +1249,7 @@ def _decode_loop(
 
     def cond_fn(current_state: Any) -> Array:
         step, _, _, any_active, *_ = current_state
-        return cast(Array, (step < max_new) & any_active)
+        return (step < max_new) & any_active
 
     def body_fn(current_state: Any) -> Any:
         step, key_state, active, _, step_logits, kv, completion, completion_mask, logps = current_state
@@ -1211,6 +1295,7 @@ def _decode_loop(
                 decode_kernel=decode_kernel,
                 decode_windows=windows,
                 row_split=row_split,
+                lora=lora,
             )
             if vocab_kernel:
                 return decoded[:, -1], next_kv
@@ -1248,6 +1333,7 @@ def tp_generate(
     decode_window_step: int = 0,
     decode_window_lower: int = 256,
     vocab_kernel: bool | str = False,
+    lora: Gemma4LoRAParams | None = None,
 ) -> RolloutBatch:
     """TP version of ``sampler.generate`` with the same loop, stopping rule and random stream.
 
@@ -1280,6 +1366,9 @@ def tp_generate(
     the same tokens whenever the logits agree, log-probabilities up to rounding.
     """
     _check_allreduce(allreduce, mesh)
+    _check_tp_lora(params, lora, mesh, allreduce=allreduce)
+    if lora is not None and (decode_kernel or decode_window_step or vocab_kernel or prefill_widths):
+        raise ValueError("direct LoRA generation uses the original full-width XLA attention and head")
     if any(w <= 0 for w in prefill_widths):
         raise ValueError("prefill widths must be positive")
     if decode_chunk < 1 or sampler_config.max_new_tokens % decode_chunk:
@@ -1299,7 +1388,7 @@ def tp_generate(
         raise ValueError("batch * vocabulary must stay below 2**32 for the 32-bit counters")
     max_new = sampler_config.max_new_tokens
 
-    def body(current: Any, ids: Array, mask: Array, rng: Array) -> tuple[Array, Array, Array, Array]:
+    def body(current: Any, ids: Array, mask: Array, rng: Array, adapters=None) -> tuple[Array, Array, Array, Array]:
         current = _row_norm_weights(current, allreduce)
         mask = mask.astype(jnp.bool_)
         logits, cache = _prefill_logits(
@@ -1311,6 +1400,7 @@ def tp_generate(
             widths=tuple(prefill_widths),
             vocab_kernel=vocab_kernel,
             row_split=row_split,
+            lora=adapters,
         )
         return _decode_loop(
             current,
@@ -1329,16 +1419,19 @@ def tp_generate(
             decode_window_lower=decode_window_lower,
             vocab_kernel=vocab_kernel,
             row_split=row_split,
+            lora=adapters,
         )
 
     rows = P(DP_AXIS)
+    extra_specs = () if lora is None else (tp_lora_param_specs(lora),)
+    extra_inputs = () if lora is None else (lora,)
     completion, completion_mask, logps, lengths = jax.shard_map(
         body,
         mesh=mesh,
-        in_specs=(param_specs, rows, rows, P()),
+        in_specs=(param_specs, rows, rows, P(), *extra_specs),
         out_specs=(rows, rows, rows, rows),
         check_vma=False,
-    )(params, prompt_ids, prompt_mask, key)
+    )(params, prompt_ids, prompt_mask, key, *extra_inputs)
     return RolloutBatch(prompt_ids, completion, completion_mask, logps, lengths)
 
 
@@ -1459,3 +1552,118 @@ def tp_generate_decode(
         check_vma=False,
     )(params, logits, cache, prompt_ids, prompt_mask, key)
     return RolloutBatch(prompt_ids, completion, completion_mask, logps, lengths)
+
+
+def make_tp_continuous_batcher(
+    config: Gemma4TextConfig,
+    sampler: SamplerConfig,
+    *,
+    mesh: Mesh,
+    param_specs: Any,
+    slots: int,
+    decode_quantum: int = 16,
+    allreduce: str = "xla",
+    prefix_reuse: bool = False,
+    prefill_widths: tuple[int, ...] = (),
+    prefill_chunk_size: int = 0,
+    prefill_fp32: bool = False,
+    prefill_batch_rows: int | None = None,
+    sort_prompts: bool = False,
+    refill: bool = True,
+    canonical_prefill_rows: bool = False,
+    lowered_observer: Callable[[str, Any], None] | None = None,
+    compiled_observer: Callable[[str, Any], None] | None = None,
+) -> ContinuousBatcher:
+    """TP backend with per-request KV positions and request-based sampling streams."""
+
+    from gemma4_posttrain_jax.continuous_batching import ContinuousBatcher, SlotState
+
+    _check_allreduce(allreduce, mesh)
+    rows_mode = attention_rows(allreduce)
+    row_split = mesh.shape[TP_AXIS] if rows_mode else 1
+    if slots % (mesh.shape[DP_AXIS] * row_split):
+        raise ValueError("slots must be divisible by DP and the actual attention row partition")
+
+    def run_prefill(current, ids, mask, *, lora=None):
+        _check_tp_lora(current, lora, mesh, allreduce=allreduce)
+        logits, cache = tp_prefill(
+            current,
+            config,
+            ids,
+            mask,
+            mesh=mesh,
+            max_new_tokens=sampler.max_new_tokens,
+            cache_prompt_width=sampler.max_prompt_len,
+            prefill_chunk_size=prefill_chunk_size,
+            param_specs=param_specs,
+            attention_rows=rows_mode,
+            lora=lora,
+        )
+        return logits[:, -1].astype(jnp.float32), cache
+
+    def run_decode(current, ids, positions, mask, cache, *, lora=None):
+        _check_tp_lora(current, lora, mesh, allreduce=allreduce)
+        cache_specs = tp_cache_specs(cache, attention_rows=rows_mode)
+
+        def body(weights, token_ids, position_ids, token_mask, kv, adapters=None):
+            weights = _row_norm_weights(weights, allreduce)
+            hidden, updated = tp_forward_text(
+                weights,
+                config,
+                token_ids[:, None],
+                position_ids[:, None],
+                token_mask[:, None],
+                kv,
+                cache_mode="append",
+                allreduce=allreduce,
+                row_split=row_split,
+                lora=adapters,
+            )
+            return tp_local_logits(weights, config, hidden)[:, -1].astype(jnp.float32), updated
+
+        rows = P(DP_AXIS)
+        extra_specs = () if lora is None else (tp_lora_param_specs(lora),)
+        extra_inputs = () if lora is None else (lora,)
+        return jax.shard_map(
+            body,
+            mesh=mesh,
+            in_specs=(param_specs, rows, rows, rows, cache_specs, *extra_specs),
+            out_specs=(P(DP_AXIS, TP_AXIS), cache_specs),
+            check_vma=False,
+        )(current, ids, positions, mask, cache, *extra_inputs)
+
+    def place_state(state: SlotState) -> SlotState:
+        specs = jax.tree.map(lambda _: P(DP_AXIS), state)._replace(
+            cache=tp_cache_specs(state.cache, attention_rows=rows_mode), logits=P(DP_AXIS, TP_AXIS)
+        )
+        return cast(
+            SlotState,
+            jax.tree.map(
+                lambda value, spec: jax.device_put(value, NamedSharding(mesh, spec)),
+                state,
+                specs,
+                is_leaf=lambda value: isinstance(value, P),
+            ),
+        )
+
+    return ContinuousBatcher(
+        config,
+        sampler,
+        slots=slots,
+        prefix_reuse=prefix_reuse,
+        prefill_widths=prefill_widths,
+        prefill_chunk_size=prefill_chunk_size,
+        prefill_fp32=prefill_fp32,
+        prefill_row_multiple=mesh.shape[DP_AXIS] * row_split,
+        prefill_batch_rows=prefill_batch_rows,
+        sort_prompts=sort_prompts,
+        refill=refill,
+        canonical_prefill_rows=canonical_prefill_rows,
+        lowered_observer=lowered_observer,
+        compiled_observer=compiled_observer,
+        decode_quantum=decode_quantum,
+        prefill_fn=run_prefill,
+        decode_fn=run_decode,
+        place_state=place_state,
+        compiler_options=generate_compiler_options(allreduce),
+    )

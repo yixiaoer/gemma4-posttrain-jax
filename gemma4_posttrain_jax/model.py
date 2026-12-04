@@ -345,6 +345,18 @@ def make_cached_qk_masks(
     order-independent along the key axis, so the physical slot order need not be chronological.
     """
 
+    if query_start.ndim == 1:
+        # Map circular positions per row using the scalar formula to preserve the original synchronous path.
+        return cast(
+            dict[str, Array],
+            jax.vmap(
+                lambda mask, start: jax.tree.map(
+                    lambda value: value[0],
+                    make_cached_qk_masks(mask[None], sliding_window, query_start=start, num_queries=num_queries),
+                )
+            )(key_mask, query_start),
+        )
+
     capacity = key_mask.shape[1]
     window_capacity = min(sliding_window, capacity)
     q_abs = (jnp.arange(num_queries, dtype=jnp.int32) + query_start)[:, None]
@@ -415,6 +427,15 @@ def _update_layer_cache(cache: LayerKVCache, key: Array, value: Array, *, start:
 
     key = key.astype(cache.key.dtype)
     value = value.astype(cache.value.dtype)
+    if start.ndim == 1:
+
+        def write(old: LayerKVCache, k: Array, v: Array, pos: Array) -> LayerKVCache:
+            updated = _update_layer_cache(
+                LayerKVCache(old.key[None], old.value[None]), k[None], v[None], start=pos, circular=circular
+            )
+            return LayerKVCache(updated.key[0], updated.value[0])
+
+        return jax.vmap(write)(cache, key, value, start)
     if not circular:
         index = (0, start, 0, 0)
         return LayerKVCache(
@@ -491,7 +512,7 @@ def forward_attention(
     shared_kv: dict[str, tuple[Array, Array]],
     kv_cache: LayerKVCache | None = None,
     cache_length: Array | None = None,
-    cache_mode: Literal["prefill", "append"] = "prefill",
+    cache_mode: Literal["prefill", "append", "extend"] = "prefill",
     lora: AttentionLoRAParams | None = None,
 ) -> tuple[Array, LayerKVCache | None]:
     """Gemma 4 attention with q/k/v norms, RoPE, scaling 1.0, KV sharing and an optional static cache.
@@ -499,7 +520,8 @@ def forward_attention(
     ``shared_kv`` is filled by non-shared layers and read by shared layers, keyed by layer type.
     With a cache, new keys are written at ``cache_length``. ``prefill`` attends directly to the
     complete prompt K/V before retaining only the sliding-window tail; ``append`` attends to the
-    updated full/circular cache and is intentionally the one-token decode path.
+    updated full/circular cache and is intentionally the one-token decode path. ``extend`` handles
+    multiple new queries, reading old circular K/V together with the new chunk before overwriting it.
     """
 
     layer_type = config.layer_types[layer_index]
@@ -536,6 +558,11 @@ def forward_attention(
             )
             if cache_mode == "append":
                 k, v = new_cache
+            elif cache_mode == "extend":
+                if layer_type == SLIDING:
+                    k, v = jnp.concatenate((kv_cache.key, k), axis=1), jnp.concatenate((kv_cache.value, v), axis=1)
+                else:
+                    k, v = new_cache
         shared_kv[layer_type] = (k, v)
 
     scores = op.einsum(q, k, "B S R H D, B T H D -> B R H S T")  # scaling is 1.0 in Gemma 4
@@ -559,7 +586,7 @@ def forward_decoder_layer(
     shared_kv: dict[str, tuple[Array, Array]],
     kv_cache: LayerKVCache | None = None,
     cache_length: Array | None = None,
-    cache_mode: Literal["prefill", "append"] = "prefill",
+    cache_mode: Literal["prefill", "append", "extend"] = "prefill",
     lora: AttentionLoRAParams | None = None,
 ) -> tuple[Array, LayerKVCache | None]:
     layer_type = config.layer_types[layer_index]
@@ -599,7 +626,9 @@ def forward_decoder_layer(
     return seq * params.layer_scalar.astype(seq.dtype), new_cache
 
 
-def init_kv_cache(config: Gemma4TextConfig, batch_size: int, capacity: int, dtype: Any) -> KVCache:
+def init_kv_cache(
+    config: Gemma4TextConfig, batch_size: int, capacity: int, dtype: Any, *, per_request: bool = False
+) -> KVCache:
     """Allocate full caches for global layers and bounded circular buffers for sliding layers."""
 
     layers: list[LayerKVCache | None] = []
@@ -610,7 +639,8 @@ def init_kv_cache(config: Gemma4TextConfig, batch_size: int, capacity: int, dtyp
             layer_capacity = min(config.sliding_window, capacity) if config.layer_types[i] == SLIDING else capacity
             shape = (batch_size, layer_capacity, layer_kv_heads(config, i), layer_head_dim(config, i))
             layers.append(LayerKVCache(jnp.zeros(shape, dtype), jnp.zeros(shape, dtype)))
-    return KVCache(tuple(layers), jnp.zeros((batch_size, capacity), jnp.bool_), jnp.zeros((), jnp.int32))
+    length_shape = (batch_size,) if per_request else ()
+    return KVCache(tuple(layers), jnp.zeros((batch_size, capacity), jnp.bool_), jnp.zeros(length_shape, jnp.int32))
 
 
 def forward_gemma4_text(
@@ -621,7 +651,7 @@ def forward_gemma4_text(
     config: Gemma4TextConfig,
     attention_mask: Array | None = None,
     kv_cache: KVCache | None = None,
-    cache_mode: Literal["prefill", "append"] = "prefill",
+    cache_mode: Literal["prefill", "append", "extend"] = "prefill",
     layer_outputs: list[Array] | None = None,
     remat_layers: bool = False,
     layer_remat_policy: Literal["full", "dots_saveable"] = "full",
@@ -630,8 +660,8 @@ def forward_gemma4_text(
     """Run the decoder and return ``(hidden after final norm, updated cache)``.
 
     ``attention_mask`` (``[B, S]`` bool, True = real token) covers the new tokens only; with a cache
-    the earlier tokens' mask lives in ``kv_cache.key_mask``. A fresh cache must use
-    ``cache_mode="prefill"``; subsequent one-token calls use ``"append"``. ``layer_outputs`` is a
+    the earlier tokens' mask lives in ``kv_cache.key_mask``. A complete fresh prompt uses
+    ``cache_mode="prefill"``; chunks use ``"extend"`` and single-token decode uses ``"append"``. ``layer_outputs`` is a
     debug hook that collects every decoder layer's output for parity tests.
     ``layer_remat_policy`` is static and only takes effect when ``remat_layers`` is enabled.
     """
@@ -656,11 +686,15 @@ def forward_gemma4_text(
         query_start: Array | int = 0
         cache_length = None
     else:
-        key_mask = lax.dynamic_update_slice(kv_cache.key_mask, attention_mask, (0, kv_cache.length))
+        key_mask = update_cache_mask(kv_cache.key_mask, attention_mask, kv_cache.length)
         query_start = kv_cache.length
         cache_length = kv_cache.length
 
-    if kv_cache is not None and cache_mode == "append":
+    if kv_cache is not None and cache_mode == "extend":
+        qk_masks = make_chunked_qk_masks(
+            kv_cache.key_mask, attention_mask, config.sliding_window, query_start=kv_cache.length
+        )
+    elif kv_cache is not None and cache_mode == "append":
         if num_queries != 1:
             raise ValueError(f'cache_mode="append" requires one token, got {num_queries}')
         qk_masks = make_cached_qk_masks(
@@ -740,7 +774,7 @@ def forward_gemma4_lm(
     config: Gemma4TextConfig,
     attention_mask: Array | None = None,
     kv_cache: KVCache | None = None,
-    cache_mode: Literal["prefill", "append"] = "prefill",
+    cache_mode: Literal["prefill", "append", "extend"] = "prefill",
     logits_to_keep: int = 0,
     lora: Gemma4LoRAParams | None = None,
 ) -> Gemma4Output:

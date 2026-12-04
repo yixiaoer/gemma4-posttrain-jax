@@ -115,6 +115,20 @@ def iteration_device_allocation(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--execution", choices=("sync", "async"), default="sync")
+    parser.add_argument(
+        "--rollout-engine",
+        choices=("native", "static64", "refill64"),
+        help="Enable TP LoRA training; async uses two learner and two rollout chips",
+    )
+    parser.add_argument("--lora-init-seed", type=int, help="Adapter initialization seed; defaults to --seed")
+    parser.add_argument("--data-path", type=Path, help="TP LoRA: local question/answer JSONL")
+    parser.add_argument("--data-order", choices=("shuffle", "sequential"), default="shuffle")
+    parser.add_argument("--rollout-prefill-rows", type=int, default=16, help="Fixed TP LoRA prefill row count")
+    parser.add_argument("--rollout-slots", type=int, default=0, help="TP LoRA slot count; 0 selects at most 64")
+    parser.add_argument(
+        "--rollout-decode-quantum", type=int, default=16, help="Maximum decode tokens per scheduler call"
+    )
     parser.add_argument("--model-path", type=Path)
     parser.add_argument("--dataset", choices=("gsm8k", "math"), default="gsm8k")
     parser.add_argument(
@@ -178,7 +192,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--lora-rank",
         type=int,
-        help="train only separate FP32 attention adapters; currently requires FSDP, beta 0 and lag 0",
+        help=(
+            "train only separate FP32 attention adapters; default sync path requires FSDP/beta 0/lag 0, "
+            "or use --rollout-engine / --execution async"
+        ),
     )
     parser.add_argument(
         "--lora-alpha", type=float, help="defaults to 2*rank; training and checkpoints keep the unscaled A/B"
@@ -451,6 +468,22 @@ def validate_resume_config(saved: Any, current: dict[str, Any]) -> None:
 
 def main(*, cycle_observer: Callable[[int, Literal["start", "end"]], None] | None = None) -> None:
     args = parse_args()
+    if args.execution == "async" or args.rollout_engine is not None:
+        from gemma4_posttrain_jax.lora_grpo import run_lora_grpo
+
+        run_lora_grpo(args, cycle_observer=cycle_observer)
+        return
+    if (
+        args.data_path is not None
+        or args.lora_init_seed is not None
+        or args.data_order != "shuffle"
+        or args.rollout_slots != 0
+        or args.rollout_prefill_rows != 16
+        or args.rollout_decode_quantum != 16
+    ):
+        raise ValueError(
+            "TP LoRA data, initialization and rollout options require --rollout-engine or --execution async"
+        )
     process_inference = args.rollout_backend == "inference-process"
     distributed_inference = args.rollout_backend == "inference-distributed"
     inference_identity = None

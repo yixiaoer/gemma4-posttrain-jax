@@ -15,6 +15,7 @@ import jax.numpy as jnp
 from jax import Array, lax
 from jax.sharding import Mesh
 
+from gemma4_posttrain_jax.chunked_prefill import chunked_prefill
 from gemma4_posttrain_jax.lora import Gemma4LoRAParams
 from gemma4_posttrain_jax.model import (
     Gemma4Output,
@@ -22,6 +23,8 @@ from gemma4_posttrain_jax.model import (
     Gemma4TextParams,
     KVCache,
     forward_gemma4_lm,
+    forward_gemma4_text,
+    forward_lm_head,
     init_kv_cache,
 )
 from gemma4_posttrain_jax.sharding import constrain_batch, constrain_batch_tree
@@ -74,6 +77,8 @@ def prefill(
     prompt_mask: Array,
     *,
     max_new_tokens: int,
+    cache_prompt_width: int | None = None,
+    chunk_size: int = 0,
     cache_dtype: Any | None = None,
     mesh: Mesh | None = None,
     lora: Gemma4LoRAParams | None = None,
@@ -85,14 +90,41 @@ def prefill(
     batch_size, prompt_width = prompt_ids.shape
     if max_new_tokens < 0:
         raise ValueError(f"max_new_tokens must be non-negative, got {max_new_tokens}")
+    if chunk_size < 0:
+        raise ValueError("chunk_size must be nonnegative")
     dtype = params.embed_tokens.dtype if cache_dtype is None else cache_dtype
     if mesh is not None:
         prompt_ids = constrain_batch(prompt_ids, mesh)
         prompt_mask = constrain_batch(prompt_mask, mesh)
-    cache = init_kv_cache(config, batch_size, prompt_width + max_new_tokens, dtype)
+    physical_width = prompt_width if cache_prompt_width is None else cache_prompt_width
+    if physical_width < prompt_width:
+        raise ValueError("cache_prompt_width cannot be smaller than the actual prefill width")
+    cache = init_kv_cache(config, batch_size, physical_width + max_new_tokens, dtype)
+    cache = cache._replace(length=jnp.asarray(physical_width - prompt_width, jnp.int32))
     if mesh is not None:
         cache = constrain_batch_tree(cache, mesh)
     with jax.named_scope("rollout_prefill"):
+        if chunk_size and prompt_width > chunk_size:
+
+            def run(ids: Array, positions: Array, mask: Array, current: KVCache) -> tuple[Array, KVCache]:
+                hidden, updated = forward_gemma4_text(
+                    params,
+                    ids,
+                    positions,
+                    config=config,
+                    attention_mask=mask,
+                    kv_cache=current,
+                    cache_mode="extend",
+                    lora=lora,
+                )
+                assert updated is not None
+                return hidden, updated
+
+            hidden, cache = chunked_prefill(
+                run, prompt_ids, _position_ids(prompt_mask), prompt_mask, cache, chunk_size=chunk_size
+            )
+            logits = forward_lm_head(params.embed_tokens, hidden[:, -1:], config.final_logit_softcapping)
+            return Gemma4Output(logits, hidden, cache)
         return forward_gemma4_lm(
             params,
             prompt_ids,
